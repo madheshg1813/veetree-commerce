@@ -1,9 +1,10 @@
 "use client"
 
-import { Badge, Heading, Input, Label, Text } from "@modules/common/components/ui"
+import { Badge, Button, Heading, Input, Label, Text } from "@modules/common/components/ui"
 import React from "react"
 
 import { applyPromotions } from "@lib/data/cart"
+import { getCartOffers, type AdvertisedCoupon } from "@lib/data/cart-offers"
 import { convertToLocale } from "@lib/util/money"
 import { HttpTypes } from "@medusajs/types"
 import Trash from "@modules/common/icons/trash"
@@ -14,9 +15,31 @@ type DiscountCodeProps = {
   cart: HttpTypes.StoreCart
 }
 
+/**
+ * The automatic promotion behind a coupon's "Also free shipping" tick (see
+ * the backend's lib/cart-offers.ts). Shown as "Free delivery", not by code.
+ */
+const COUPON_FREE_SHIPPING_CODE = "COUPON-FREE-SHIPPING"
+
+const rupees = (amount: number, currency_code: string) =>
+  convertToLocale({ amount, currency_code })
+
 const DiscountCode: React.FC<DiscountCodeProps> = ({ cart }) => {
   const [isOpen, setIsOpen] = React.useState(false)
   const [errorMessage, setErrorMessage] = React.useState("")
+  const [offers, setOffers] = React.useState<AdvertisedCoupon[]>([])
+  const [applying, setApplying] = React.useState<string | null>(null)
+  const [offerError, setOfferError] = React.useState("")
+
+  React.useEffect(() => {
+    let cancelled = false
+    getCartOffers().then((d) => {
+      if (!cancelled) setOffers(d.coupons)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const { promotions = [] } = cart
   const removePromotionCode = async (code: string) => {
@@ -53,9 +76,101 @@ const DiscountCode: React.FC<DiscountCodeProps> = ({ cart }) => {
     }
   }
 
+  const appliedCodes = new Set(
+    promotions.map((p) => p.code).filter((c): c is string => Boolean(c))
+  )
+  // The coupon minimum is checked on the item total before discounts, so
+  // this matches what decides whether the code applies.
+  const itemTotal = Number(cart.original_item_total ?? cart.item_total ?? 0)
+  const currency = cart.currency_code ?? "inr"
+
+  const applyOffer = async (code: string) => {
+    setOfferError("")
+    setApplying(code)
+    try {
+      await applyPromotions([...Array.from(appliedCodes), code])
+    } catch (e) {
+      setOfferError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setApplying(null)
+    }
+  }
+
   return (
     <div className="w-full bg-white flex flex-col">
       <div className="txt-medium">
+        {offers.length > 0 && (
+          <div className="w-full mb-5" data-testid="available-coupons">
+            <Heading className="txt-medium mb-2">Available coupons</Heading>
+            <div className="flex flex-col gap-y-2">
+              {offers.map((offer) => {
+                const applied = appliedCodes.has(offer.code)
+                const short =
+                  offer.minSpend !== null && itemTotal < offer.minSpend
+                    ? offer.minSpend - itemTotal
+                    : 0
+                return (
+                  <div
+                    key={offer.code}
+                    className="flex items-start justify-between gap-x-3 rounded-md border border-dashed border-gray-300 p-3"
+                    data-testid="available-coupon"
+                  >
+                    <div className="flex flex-col gap-y-1 min-w-0">
+                      <span className="flex items-center gap-x-2 flex-wrap">
+                        <Badge color="grey" className="font-mono">
+                          {offer.code}
+                        </Badge>
+                        <Text className="txt-small-plus">{offer.title}</Text>
+                      </span>
+                      {offer.description && (
+                        <Text className="txt-small text-ui-fg-subtle">
+                          {offer.description}
+                        </Text>
+                      )}
+                      {(offer.freeShipping || offer.minSpend !== null) && (
+                        <Text className="txt-small text-ui-fg-subtle">
+                          {[
+                            offer.freeShipping ? "Includes free delivery" : null,
+                            offer.minSpend !== null
+                              ? `On orders of ${rupees(offer.minSpend, currency)} or more`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </Text>
+                      )}
+                      {!applied && short > 0 && (
+                        <Text className="txt-small text-orange-700">
+                          Add {rupees(short, currency)} more to use this coupon
+                        </Text>
+                      )}
+                    </div>
+                    {applied ? (
+                      <Badge color="green">Applied</Badge>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        type="button"
+                        disabled={short > 0 || applying !== null}
+                        isLoading={applying === offer.code}
+                        onClick={() => applyOffer(offer.code)}
+                        data-testid="apply-available-coupon"
+                      >
+                        Apply
+                      </Button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+            <ErrorMessage
+              error={offerError}
+              data-testid="available-coupon-error-message"
+            />
+          </div>
+        )}
+
         <form action={(a) => addPromotionCode(a)} className="w-full mb-5">
           <Label className="flex gap-x-1 my-2 items-center">
             <button
@@ -118,25 +233,27 @@ const DiscountCode: React.FC<DiscountCodeProps> = ({ cart }) => {
                         <Badge
                           color={promotion.is_automatic ? "green" : "grey"}
                         >
-                          {promotion.code}
-                        </Badge>{" "}
-                        (
-                        {promotion.application_method?.value !== undefined &&
-                          promotion.application_method.currency_code !==
-                            undefined && (
+                          {promotion.code === COUPON_FREE_SHIPPING_CODE
+                            ? "Free delivery"
+                            : promotion.code}
+                        </Badge>
+                        {promotion.code !== COUPON_FREE_SHIPPING_CODE &&
+                          promotion.application_method?.value !== undefined &&
+                          (promotion.application_method.type === "percentage" ? (
+                            <> ({promotion.application_method.value}%)</>
+                          ) : promotion.application_method.currency_code !==
+                            undefined ? (
                             <>
-                              {promotion.application_method.type ===
-                              "percentage"
-                                ? `${promotion.application_method.value}%`
-                                : convertToLocale({
-                                    amount: +promotion.application_method.value,
-                                    currency_code:
-                                      promotion.application_method
-                                        .currency_code,
-                                  })}
+                              {" "}
+                              (
+                              {convertToLocale({
+                                amount: +promotion.application_method.value,
+                                currency_code:
+                                  promotion.application_method.currency_code,
+                              })}
+                              )
                             </>
-                          )}
-                        )
+                          ) : null)}
                         {/* {promotion.is_automatic && (
                           <Tooltip content="This promotion is automatically applied">
                             <InformationCircleSolid className="inline text-zinc-400" />
