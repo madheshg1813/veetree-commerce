@@ -26,6 +26,23 @@ describe("validateSettings coupons", () => {
     const s = validateSettings({ coupons: [{ code: "A", title: "t", freeShipping: true }] })
     expect(s.coupons[0].freeShipping).toBe(true)
   })
+  it("reads the minimum spend, blank meaning none", () => {
+    const s = validateSettings({
+      coupons: [
+        { code: "A", title: "t", minSpend: "599" },
+        { code: "B", title: "t", minSpend: "" },
+        { code: "C", title: "t" },
+      ],
+    })
+    expect(s.coupons.map((c) => c.minSpend)).toEqual([599, null, null])
+  })
+  it("refuses a minimum spend that is not whole positive rupees", () => {
+    for (const minSpend of ["abc", "-5", "0", "599.5"]) {
+      expect(() => validateSettings({ coupons: [{ code: "A", title: "t", minSpend }] })).toThrow(
+        /minimum spend/
+      )
+    }
+  })
   it("refuses to list the managed promotion", () => {
     expect(() =>
       validateSettings({ coupons: [{ code: COUPON_FREE_SHIPPING_CODE, title: "t" }] })

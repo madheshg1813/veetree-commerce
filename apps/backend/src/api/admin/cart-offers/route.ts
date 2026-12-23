@@ -5,6 +5,7 @@ import {
   getSettings,
   saveSettings,
   syncCouponFreeShipping,
+  syncCouponMinimums,
   freeShippingCodes,
   validateSettings,
   LIMITS,
@@ -36,6 +37,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   const settings = validateSettings(req.body)
   // The promotion first: if it cannot be written, nothing is saved, so the
   // page never says a code brings free shipping when checkout would not.
+  await syncCouponMinimums(req.scope, settings.coupons)
   await syncCouponFreeShipping(req.scope, freeShippingCodes(settings))
   await saveSettings(req.scope, settings)
   res.json(await view(req, settings))

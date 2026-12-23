@@ -52,6 +52,12 @@ export interface AdvertisedCoupon {
    * below (COUPON_FREE_SHIPPING_CODE), so a shopper still types one code.
    */
   freeShipping: boolean
+  /**
+   * Whole rupees the items must come to, before any discount, for the code
+   * to apply; null for no minimum. Saved onto the promotion as a rule (see
+   * syncCouponMinimums), because the Promotions form cannot add one.
+   */
+  minSpend: number | null
 }
 
 /**
@@ -93,6 +99,18 @@ const text = (v: unknown, label: string, max: number, required: boolean): string
   if (required && !s) throw invalid(`${label} is required.`)
   if (s.length > max) throw invalid(`${label} must be at most ${max} characters (it is ${s.length}).`)
   return s
+}
+
+/** Blank means none; otherwise whole, positive rupees. */
+const rupeesOrNull = (v: unknown, label: string): number | null => {
+  if (v === undefined || v === null || (typeof v === "string" && v.trim() === "")) return null
+  const n = typeof v === "string" ? Number(v) : v
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) {
+    throw invalid(`${label} must be a positive number of rupees, or left blank.`)
+  }
+  if (!Number.isInteger(n)) throw invalid(`${label} must be whole rupees.`)
+  if (n > LIMITS.maxRupees) throw invalid(`${label} is too large.`)
+  return n
 }
 
 const list = (v: unknown, label: string, max: number): unknown[] => {
@@ -164,6 +182,7 @@ export function validateSettings(input: unknown): CartOffersSettings {
       title: text(c.title, `Coupon ${i + 1}: the title`, LIMITS.title, true),
       description: text(c.description, `Coupon ${i + 1}: the description`, LIMITS.description, false),
       freeShipping: c.freeShipping === true,
+      minSpend: rupeesOrNull(c.minSpend, `Coupon ${i + 1}: the minimum spend`),
     }
   })
   const codes = new Set(coupons.map((c) => c.code.toLowerCase()))
@@ -526,4 +545,57 @@ export async function couponCodesContext(
       .filter((c): c is string => Boolean(c) && ticked.has(c!))
   )
   return applying.size ? { [COUPON_CODES_ATTRIBUTE]: [...applying] } : {}
+}
+
+/*
+ * Minimum spend on a coupon.
+ *
+ * The rule is on the item total before discounts (original_item_total), not
+ * after: after would count the coupon's own discount, so a ₹620 cart would
+ * drop to ₹558 with 10% off, lose the code on the next refresh, go back to
+ * ₹620, and so on.
+ */
+export const MIN_SPEND_ATTRIBUTE = "original_item_total"
+
+/**
+ * Puts each listed coupon's minimum onto its promotion as an
+ * "original_item_total >= X" rule, or takes the rule off when the minimum is
+ * blank. Codes with no promotion are skipped: the page already shows them as
+ * hidden.
+ */
+export async function syncCouponMinimums(
+  container: MedusaContainer,
+  coupons: Pick<AdvertisedCoupon, "code" | "minSpend">[]
+): Promise<void> {
+  if (!coupons.length) return
+  const promotions = container.resolve(Modules.PROMOTION)
+  const found = (await promotions.listPromotions(
+    { code: coupons.map((c) => c.code) },
+    { relations: ["rules", "rules.values"], take: coupons.length * 2 }
+  )) as unknown as { id: string; code: string; rules?: (RuleRow & { operator?: string })[] }[]
+  const byCode = new Map(found.map((p) => [p.code, p]))
+
+  for (const c of coupons) {
+    const promotion = byCode.get(c.code)
+    if (!promotion) continue
+    const own = (promotion.rules ?? []).filter((r) => r.attribute === MIN_SPEND_ATTRIBUTE)
+    if (c.minSpend === null) {
+      if (own.length) await promotions.removePromotionRules(promotion.id, own.map((r) => r.id))
+      continue
+    }
+    const value = String(c.minSpend)
+    const [keep, ...extra] = own
+    if (extra.length) await promotions.removePromotionRules(promotion.id, extra.map((r) => r.id))
+    if (!keep) {
+      await promotions.addPromotionRules(promotion.id, [
+        { attribute: MIN_SPEND_ATTRIBUTE, operator: "gte", values: [value] },
+      ])
+    } else if (
+      keep.operator !== "gte" ||
+      keep.values?.length !== 1 ||
+      keep.values[0].value !== value
+    ) {
+      await promotions.updatePromotionRules([{ id: keep.id, operator: "gte", values: [value] }])
+    }
+  }
 }

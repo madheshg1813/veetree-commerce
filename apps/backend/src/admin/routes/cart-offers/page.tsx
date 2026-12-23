@@ -26,7 +26,9 @@ interface Saved {
   announcement: string
   announcementEnabled: boolean
   milestones: { amount: number; label: string; kind: Kind }[]
-  coupons: { code: string; title: string; description: string; freeShipping: boolean }[]
+  coupons: {
+    code: string; title: string; description: string; freeShipping: boolean; minSpend: number | null
+  }[]
   coupon_states?: Record<string, CouponState>
   free_shipping?: { name: string; found: boolean; threshold: number | null }[]
 }
@@ -39,7 +41,11 @@ interface Promotion {
 }
 
 interface MilestoneRow { amount: string; label: string; kind: Kind }
-interface CouponRow { code: string; title: string; description: string; freeShipping: boolean }
+interface CouponRow {
+  code: string; title: string; description: string; freeShipping: boolean
+  /** Text while editing; blank for no minimum. */
+  minSpend: string
+}
 
 /** The automatic promotion behind "Also free shipping"; see lib/cart-offers.ts. */
 const COUPON_FREE_SHIPPING_CODE = "COUPON-FREE-SHIPPING"
@@ -93,7 +99,7 @@ const CartOffersPage = () => {
     announcement: a,
     announcementEnabled: e,
     milestones: m.map((r) => ({ amount: Number(r.amount), label: r.label, kind: r.kind })),
-    coupons: c,
+    coupons: c.map((r) => ({ ...r, minSpend: r.minSpend.trim() === "" ? null : r.minSpend.trim() })),
   })
 
   const fill = (d: Saved) => {
@@ -101,10 +107,11 @@ const CartOffersPage = () => {
     setAnnouncement(d.announcement)
     setEnabled(d.announcementEnabled)
     setMilestones(m)
-    setCoupons(d.coupons)
+    const cs = d.coupons.map((r) => ({ ...r, minSpend: r.minSpend === null ? "" : String(r.minSpend) }))
+    setCoupons(cs)
     setStates(d.coupon_states ?? {})
     setFreeShipping(d.free_shipping ?? [])
-    setSavedJson(JSON.stringify(payload(d.announcement, d.announcementEnabled, m, d.coupons)))
+    setSavedJson(JSON.stringify(payload(d.announcement, d.announcementEnabled, m, cs)))
     setSavedShipping(d.milestones.find((r) => r.kind === "shipping")?.amount ?? null)
   }
 
@@ -342,6 +349,20 @@ const CartOffersPage = () => {
               rows={2} disabled={loading} value={c.description}
               onChange={(e) => setCoupon(i, { description: e.target.value })} />
             <div className="flex items-center gap-x-2">
+              <Label htmlFor={`min-spend-${c.code}`} size="small" className="w-40">
+                Minimum spend (optional)
+              </Label>
+              <Text size="small" className="text-ui-fg-muted">₹</Text>
+              <div className="w-32">
+                <Input id={`min-spend-${c.code}`} type="number" min={1} step={1} placeholder="599"
+                  disabled={loading} value={c.minSpend}
+                  onChange={(e) => setCoupon(i, { minSpend: e.target.value })} />
+              </div>
+              <Text size="xsmall" className="text-ui-fg-muted">
+                Items must come to at least this, before discounts. Blank for any cart.
+              </Text>
+            </div>
+            <div className="flex items-center gap-x-2">
               <Checkbox id={`free-shipping-${c.code}`} checked={c.freeShipping} disabled={loading}
                 onCheckedChange={(v) => setCoupon(i, { freeShipping: v === true })} />
               <Label htmlFor={`free-shipping-${c.code}`} size="small">
@@ -354,7 +375,7 @@ const CartOffersPage = () => {
           <Select
             value=""
             disabled={loading || coupons.length >= MAX_COUPONS || pickable.length === 0}
-            onValueChange={(code) => code && setCoupons([...coupons, { code, title: "", description: "", freeShipping: false }])}
+            onValueChange={(code) => code && setCoupons([...coupons, { code, title: "", description: "", freeShipping: false, minSpend: "" }])}
           >
             <Select.Trigger>
               <Select.Value placeholder={
@@ -449,6 +470,11 @@ const CartOffersPage = () => {
             On save this page keeps an automatic promotion, {COUPON_FREE_SHIPPING_CODE}, in step
             with the ticked codes. Shoppers see it in the cart next to their code. Leave it
             alone under Promotions; this page rewrites it on every save.
+          </li>
+          <li>
+            <b>Minimum spend</b> is written onto the coupon's promotion when you save, as a
+            condition on the item total before discounts. The Promotions form cannot add this
+            condition, so set it here; clearing the box and saving takes it off.
           </li>
         </ul>
       </div>
