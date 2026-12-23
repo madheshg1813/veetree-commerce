@@ -2,6 +2,7 @@ import { defineRouteConfig } from "@medusajs/admin-sdk"
 import {
   Badge,
   Button,
+  Checkbox,
   Container,
   Heading,
   Input,
@@ -25,7 +26,7 @@ interface Saved {
   announcement: string
   announcementEnabled: boolean
   milestones: { amount: number; label: string; kind: Kind }[]
-  coupons: { code: string; title: string; description: string }[]
+  coupons: { code: string; title: string; description: string; freeShipping: boolean }[]
   coupon_states?: Record<string, CouponState>
   free_shipping?: { name: string; found: boolean; threshold: number | null }[]
 }
@@ -38,7 +39,10 @@ interface Promotion {
 }
 
 interface MilestoneRow { amount: string; label: string; kind: Kind }
-interface CouponRow { code: string; title: string; description: string }
+interface CouponRow { code: string; title: string; description: string; freeShipping: boolean }
+
+/** The automatic promotion behind "Also free shipping"; see lib/cart-offers.ts. */
+const COUPON_FREE_SHIPPING_CODE = "COUPON-FREE-SHIPPING"
 
 const MAX_MILESTONES = 3
 const MAX_COUPONS = 10
@@ -204,7 +208,9 @@ const CartOffersPage = () => {
     setCoupons(coupons.map((c, j) => (j === i ? { ...c, ...patch } : c)))
 
   const promoByCode = useMemo(() => new Map(promotions.map((p) => [p.code, p])), [promotions])
-  const pickable = promotions.filter((p) => !coupons.some((c) => c.code === p.code))
+  const pickable = promotions.filter(
+    (p) => p.code !== COUPON_FREE_SHIPPING_CODE && !coupons.some((c) => c.code === p.code)
+  )
 
   const couponBadge = (code: string) => {
     // A saved state comes from the server's full check (dates, usage limits);
@@ -335,13 +341,20 @@ const CartOffersPage = () => {
             <Textarea placeholder="Description (optional), e.g. This week only" maxLength={160}
               rows={2} disabled={loading} value={c.description}
               onChange={(e) => setCoupon(i, { description: e.target.value })} />
+            <div className="flex items-center gap-x-2">
+              <Checkbox id={`free-shipping-${c.code}`} checked={c.freeShipping} disabled={loading}
+                onCheckedChange={(v) => setCoupon(i, { freeShipping: v === true })} />
+              <Label htmlFor={`free-shipping-${c.code}`} size="small">
+                Also free shipping: this code takes off the delivery charge too
+              </Label>
+            </div>
           </div>
         ))}
         <div className="w-72">
           <Select
             value=""
             disabled={loading || coupons.length >= MAX_COUPONS || pickable.length === 0}
-            onValueChange={(code) => code && setCoupons([...coupons, { code, title: "", description: "" }])}
+            onValueChange={(code) => code && setCoupons([...coupons, { code, title: "", description: "", freeShipping: false }])}
           >
             <Select.Trigger>
               <Select.Value placeholder={
@@ -428,6 +441,14 @@ const CartOffersPage = () => {
           <li>
             Coupons are created under <b>Promotions</b>. This page only chooses which ones are
             shown to shoppers.
+          </li>
+          <li>
+            <b>Also free shipping</b> gives one code two effects: its own discount, plus ₹0
+            delivery. Free shipping only applies while the code's own discount does, so an
+            expired code, or one whose minimum spend the cart has not reached, gives neither.
+            On save this page keeps an automatic promotion, {COUPON_FREE_SHIPPING_CODE}, in step
+            with the ticked codes. Shoppers see it in the cart next to their code. Leave it
+            alone under Promotions; this page rewrites it on every save.
           </li>
         </ul>
       </div>

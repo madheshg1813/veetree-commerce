@@ -46,6 +46,12 @@ export interface AdvertisedCoupon {
   code: string
   title: string
   description: string
+  /**
+   * Whether the code also takes the delivery charge off. Its promotion gives
+   * the discount; the free shipping comes from the one automatic promotion
+   * below (COUPON_FREE_SHIPPING_CODE), so a shopper still types one code.
+   */
+  freeShipping: boolean
 }
 
 /**
@@ -147,10 +153,17 @@ export function validateSettings(input: unknown): CartOffersSettings {
 
   const coupons = list(body.coupons, "Coupons", LIMITS.coupons).map((raw, i) => {
     const c = record(raw, `Coupon ${i + 1}`)
+    if (c.freeShipping !== undefined && typeof c.freeShipping !== "boolean") {
+      throw invalid(`Coupon ${i + 1}: freeShipping must be true or false.`)
+    }
+    if (c.code === COUPON_FREE_SHIPPING_CODE) {
+      throw invalid(`${COUPON_FREE_SHIPPING_CODE} is managed by this page and cannot be listed.`)
+    }
     return {
       code: text(c.code, `Coupon ${i + 1}: the code`, LIMITS.code, true),
       title: text(c.title, `Coupon ${i + 1}: the title`, LIMITS.title, true),
       description: text(c.description, `Coupon ${i + 1}: the description`, LIMITS.description, false),
+      freeShipping: c.freeShipping === true,
     }
   })
   const codes = new Set(coupons.map((c) => c.code.toLowerCase()))
@@ -356,4 +369,161 @@ export async function applyFreeShipping(
     await setOptionPrices(container, option.id, prices)
   }
   return { updated: plan.map((p) => p.option.name), missing }
+}
+
+/*
+ * Free shipping that comes with a coupon.
+ *
+ * A promotion takes off either items or shipping, never both, so a code that
+ * does both is two promotions: the coupon itself, and one automatic promotion
+ * that takes 100% off shipping. That one carries a single rule, that the cart
+ * context's COUPON_CODES_ATTRIBUTE includes one of the ticked codes, and the
+ * setPromotionContext hook (src/workflows/hooks/coupon-free-shipping.ts) puts
+ * there only the codes that are really discounting the cart at that moment.
+ * A shopper types one code and gets both; remove the code, or let it stop
+ * applying, and the free shipping goes with it on the next refresh.
+ */
+export const COUPON_FREE_SHIPPING_CODE = "COUPON-FREE-SHIPPING"
+export const COUPON_CODES_ATTRIBUTE = "veetree_coupon_codes"
+
+interface RuleRow {
+  id: string
+  attribute: string
+  values?: { value: string }[]
+}
+
+/**
+ * Makes the automatic promotion match exactly `codes`: created on first use,
+ * its rule's values replaced after that, and switched to inactive (not
+ * deleted, so its usage history stays) when no code is ticked.
+ */
+export async function syncCouponFreeShipping(
+  container: MedusaContainer,
+  codes: string[]
+): Promise<void> {
+  const promotions = container.resolve(Modules.PROMOTION)
+  const [existing] = (await promotions.listPromotions(
+    { code: COUPON_FREE_SHIPPING_CODE },
+    { relations: ["rules", "rules.values"], take: 1 }
+  )) as unknown as { id: string; status?: string; rules?: RuleRow[] }[]
+
+  if (!codes.length) {
+    if (existing && existing.status !== "inactive") {
+      await promotions.updatePromotions([{ id: existing.id, status: "inactive" }])
+    }
+    return
+  }
+
+  if (!existing) {
+    await promotions.createPromotions([
+      {
+        code: COUPON_FREE_SHIPPING_CODE,
+        type: "standard",
+        status: "active",
+        is_automatic: true,
+        application_method: {
+          type: "percentage",
+          target_type: "shipping_methods",
+          allocation: "across",
+          value: 100,
+        },
+        rules: [{ attribute: COUPON_CODES_ATTRIBUTE, operator: "in", values: codes }],
+      },
+    ])
+    return
+  }
+
+  // Anything else on the promotion (a rule added by hand in Promotions)
+  // would narrow when it applies, so it goes.
+  const rules = existing.rules ?? []
+  const own = rules.find((r) => r.attribute === COUPON_CODES_ATTRIBUTE)
+  const others = rules.filter((r) => r !== own).map((r) => r.id)
+  if (others.length) await promotions.removePromotionRules(existing.id, others)
+  if (own) {
+    await promotions.updatePromotionRules([{ id: own.id, operator: "in", values: codes }])
+  } else {
+    await promotions.addPromotionRules(existing.id, [
+      { attribute: COUPON_CODES_ATTRIBUTE, operator: "in", values: codes },
+    ])
+  }
+  await promotions.updatePromotions([
+    {
+      id: existing.id,
+      status: "active",
+      is_automatic: true,
+      application_method: {
+        type: "percentage",
+        target_type: "shipping_methods",
+        allocation: "across",
+        value: 100,
+      },
+    },
+  ])
+}
+
+export const freeShippingCodes = (settings: CartOffersSettings) =>
+  settings.coupons.filter((c) => c.freeShipping).map((c) => c.code)
+
+interface CartForPromotions {
+  items?: { adjustments?: { code?: string | null }[] | null }[] | null
+  shipping_methods?: { adjustments?: { code?: string | null }[] | null }[] | null
+}
+
+/**
+ * The codes the cart will carry once this promotion update is done, worked
+ * out the way Medusa's getPromotionCodesToApply step does it.
+ */
+export function codesAfter(cart: CartForPromotions, action: string, input: string[]): string[] {
+  const codes = new Set<string>()
+  if (action !== "replace") {
+    for (const row of [...(cart.items ?? []), ...(cart.shipping_methods ?? [])]) {
+      for (const a of row?.adjustments ?? []) if (a?.code) codes.add(a.code)
+    }
+  }
+  if (action === "remove") input.forEach((c) => codes.delete(c))
+  else input.forEach((c) => codes.add(c))
+  codes.delete(COUPON_FREE_SHIPPING_CODE)
+  return [...codes]
+}
+
+/**
+ * What the setPromotionContext hook adds: the ticked codes that actually
+ * produce a discount on this cart. Having the code on the cart is not
+ * enough: its promotion may have expired, run out, or have rules (a minimum
+ * spend, a customer group) this cart does not meet, and then it should not
+ * bring free shipping either. So the coupons are run through the Promotion
+ * module first, and only those that come back with an adjustment count.
+ */
+export async function couponCodesContext(
+  container: MedusaContainer,
+  cart: CartForPromotions,
+  action: string,
+  input: string[]
+): Promise<Record<string, string[]>> {
+  const settings = await getSettings(container)
+  const ticked = new Set(freeShippingCodes(settings))
+  if (!ticked.size) return {}
+  const codes = codesAfter(cart, action, input)
+  if (!codes.some((c) => ticked.has(c))) return {}
+
+  const promotions = container.resolve(Modules.PROMOTION)
+  let actions: { action: string; code?: string }[]
+  try {
+    actions = (await promotions.computeActions(
+      codes,
+      cart as Parameters<typeof promotions.computeActions>[1],
+      { prevent_auto_promotions: true }
+    )) as unknown as { action: string; code?: string }[]
+  } catch {
+    // The real computation that follows will report the problem; here it
+    // only means no free shipping.
+    return {}
+  }
+  const applying = new Set(
+    actions
+      .filter((a) => a.action === "addItemAdjustment" || a.action === "addShippingMethodAdjustment")
+      .map((a) => a.code)
+      .filter((c): c is string => Boolean(c) && ticked.has(c!))
+  )
+  return applying.size ? { [COUPON_CODES_ATTRIBUTE]: [...applying] } : {}
 }
